@@ -1,0 +1,13 @@
+# User service: desktop notifications on RAM overheat, and sound through the session audio (PipeWire/PulseAudio) only if
+# the system service has no motherboard PC speaker. Reads /run/mc3-display/level written by mc3-display.service.
+[Unit]
+Description=RAM overheat notifications and fallback sound for mc3-display
+Documentation=man:mc3-display-alarm(1)
+
+[Service]
+ExecStart=/usr/bin/mc3-display-alarm
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

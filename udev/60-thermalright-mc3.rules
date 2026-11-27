@@ -1,3 +1,5 @@
 # Thermalright MC-3 Digital (USB HID 0416:8001): access without root for the plugdev group (the service) and for the
 # logged-in user (uaccess, manual checks); the device appearing starts the mc3-display system service at once.
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0416", ATTRS{idProduct}=="8001", MODE="0660", GROUP="plugdev", TAG+="uaccess", TAG+="systemd", ENV{SYSTEMD_WANTS}+="mc3-display.service"
+# PC speaker (pcspkr): write access for the plugdev group - the mc3-display service beeps on overheat (only this device).
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="PC Speaker", MODE="0660", GROUP="plugdev"

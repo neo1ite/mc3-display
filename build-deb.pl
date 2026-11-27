@@ -34,6 +34,9 @@ for my $tool (qw(dpkg-deb pod2man gzip)) {
 my $R = $FindBin::Bin;
 my %SRC = (
 	'usr/bin/mc3-display'                           => ["$R/mc3-display", 0755],
+	'usr/bin/mc3-display-alarm'                     => ["$R/mc3-display-alarm", 0755],
+	'usr/lib/systemd/user/mc3-display-alarm.service' => ["$R/systemd/mc3-display-alarm.service", 0644],
+	'usr/lib/modules-load.d/mc3-display.conf'      => ["$R/modules-load/mc3-display.conf", 0644],
 	'usr/lib/udev/rules.d/60-thermalright-mc3.rules' => ["$R/udev/60-thermalright-mc3.rules", 0644],
 	'usr/lib/systemd/system/mc3-display.service'    => ["$R/systemd/mc3-display.service", 0644],
 	'etc/default/mc3-display'                       => ["$R/default/mc3-display", 0644],
@@ -62,9 +65,11 @@ for my $dst (sort keys %SRC) {
 }
 make_path("$root/DEBIAN", "$root/usr/share/man/man1");
 
-system('pod2man', '--utf8', '--section=1', "--release=$ver", '--center=mc3-display', '--name=MC3-DISPLAY', "$R/mc3-display",
-	"$root/usr/share/man/man1/$pkg.1") == 0 or die "build-deb.pl: pod2man failed\n";
-system('gzip', '-9n', "$root/usr/share/man/man1/$pkg.1") == 0 or die "gzip\n";
+for my $prog (qw(mc3-display mc3-display-alarm)) {
+	system('pod2man', '--utf8', '--section=1', "--release=$ver", '--center=mc3-display', "--name=\U$prog", "$R/$prog",
+		"$root/usr/share/man/man1/$prog.1") == 0 or die "build-deb.pl: pod2man $prog failed\n";
+	system('gzip', '-9n', "$root/usr/share/man/man1/$prog.1") == 0 or die "gzip\n";
+}
 
 spew("$root/usr/share/doc/$pkg/copyright", <<"EOF");
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
@@ -102,7 +107,7 @@ Architecture: all
 Maintainer: $name <$mail>
 Installed-Size: @{[ int($bytes / 1024) + 1 ]}
 Depends: perl (>= 5.30), udev, systemd
-Recommends: dmidecode
+Recommends: dmidecode, libnotify-bin, pipewire-bin | pulseaudio-utils | alsa-utils
 Section: utils
 Priority: optional
 Homepage: https://github.com/neo1ite/mc3-display
@@ -113,6 +118,9 @@ Description: RAM temperature on the Thermalright MC-3 Digital cooler display
  memory (GB) and memory speed (MT/s), alone or in a loop. Includes a udev
  rule for access without root and a hardened systemd service that starts
  as soon as the cooler appears (at boot or on plug-in), without user login.
+ Overheat: red, then a blinking display with beeps and a siren through the
+ motherboard PC speaker; desktop notifications and fallback sound in the
+ user session (mc3-display-alarm).
 EOF
 spew("$root/DEBIAN/conffiles", "/etc/default/mc3-display\n");
 
@@ -120,14 +128,24 @@ spew("$root/DEBIAN/postinst", <<'EOF', 0755);
 #!/bin/sh
 set -e
 if [ "$1" = configure ]; then
+	# пищалка платы - для сигналов о перегреве (Ubuntu запрещает только её автозагрузку; при загрузке её грузит modules-load.d)
+	modprobe pcspkr 2>/dev/null || true
 	if command -v udevadm >/dev/null 2>&1; then
 		udevadm control --reload-rules || true
+	fi
+	# правило с тем же именем в /etc полностью перекрывает пакетное - тогда не будет ни доступа к пищалке, ни запуска при
+	# подключении кулера
+	if [ -e /etc/udev/rules.d/60-thermalright-mc3.rules ]; then
+		echo "mc3-display: ВНИМАНИЕ: /etc/udev/rules.d/60-thermalright-mc3.rules перекрывает правило пакета - удалите его:"
+		echo "  sudo rm /etc/udev/rules.d/60-thermalright-mc3.rules && sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=input --subsystem-match=hidraw && sudo systemctl restart mc3-display"
 	fi
 	if [ -d /run/systemd/system ]; then
 		systemctl daemon-reload || true
 		deb-systemd-helper enable mc3-display.service >/dev/null || true
 		# the cooler is already connected - start now (otherwise the service starts when it appears or at boot)
 		deb-systemd-invoke restart mc3-display.service >/dev/null || true
+		# уведомления и резервный звук в сеансе пользователя - включить для всех пользователей (запустится при входе)
+		deb-systemd-helper --user enable mc3-display-alarm.service >/dev/null || true
 	fi
 	echo "mc3-display: service enabled and started (systemctl status mc3-display); options - /etc/default/mc3-display"
 	echo "mc3-display: if another process drove the display before (a script or your own service) - stop it: one device"
@@ -152,6 +170,7 @@ if [ -d /run/systemd/system ]; then
 fi
 if [ "$1" = purge ] && command -v deb-systemd-helper >/dev/null 2>&1; then
 	deb-systemd-helper purge mc3-display.service >/dev/null || true
+	deb-systemd-helper --user purge mc3-display-alarm.service >/dev/null || true
 fi
 if [ "$1" = remove ] || [ "$1" = purge ]; then
 	command -v udevadm >/dev/null 2>&1 && udevadm control --reload-rules || true

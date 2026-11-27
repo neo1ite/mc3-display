@@ -8,12 +8,14 @@ use Getopt::Long qw(:config no_ignore_case bundling);
 use Pod::Usage;
 use Time::HiRes qw(sleep time);
 
-our $VERSION = q{1.5.0};
+our $VERSION = q{1.6.1};
 (my $ME = $0) =~ s{.*/}{};    # имя, под которым запущен (mc3-display из пакета или из клона)
 
-my %opt = (rotate => 0, interval => 1, brightness => 100, warn => 50, crit => 65, mode => q{temp},
+my %opt = (rotate => 0, interval => 1, brightness => 100, warn => 50, crit => 65, q{alarm-margin} => 5, mode => q{temp},
+	sound => q{auto}, q{beep-every} => 2.5,
+	q{level-file} => q{/run/mc3-display/level},
 	q{freq-file} => q{/run/mc3-display/mem-speed});
-GetOptions(\%opt, 'help|h', 'usage', 'version|V', 'mode=s', 'cycle=s', 'freq=i', 'freq-file=s', 'write-mem-speed=s', "once", "test", "icons", "rotate!", "text=s", "dot", 'value=i', 'handshake', 'device=s',
+GetOptions(\%opt, 'help|h', 'usage', 'version|V', 'alarm=f', 'alarm-margin=f', 'level-file=s', 'fake-temp=f', 'demo', 'sound=s', 'beep-every=f', 'mode=s', 'cycle=s', 'freq=i', 'freq-file=s', 'write-mem-speed=s', "once", "test", "icons", "rotate!", "text=s", "dot", 'value=i', 'handshake', 'device=s',
 	'interval=f', 'brightness=i', 'warn=i', 'crit=i')
 	or pod2usage(-verbose => 99, -sections => [q{СИНТАКСИС}], -exitval => 2, -output => \*STDERR);
 pod2usage(-verbose => 2, -exitval => 0, -noperldoc => 1) if $opt{help};
@@ -59,6 +61,20 @@ for my $item (split /,/, $opt{cycle} // "$opt{mode}:0") {
 	$MODES{$m} or die "$ME: неизвестный режим «$m» (temp, mem, freq)\n";
 	push @plan, [$m, $s // 5];
 }
+# --demo: показать уровни тревоги без нагрева. Системная служба пишет в тот же дисплей - на время демонстрации её надо
+# остановить (это может только root), а после - запустить снова, даже если демонстрацию прервали.
+my $service_stopped;
+if ($opt{demo}) {
+	if (system('systemctl is-active --quiet mc3-display 2>/dev/null') == 0) {
+		$> == 0 or die "$ME: --demo останавливает службу mc3-display - нужен root: sudo $ME --demo\n";
+		print "→ systemctl stop mc3-display (на время демонстрации)\n";
+		system(qw(systemctl stop mc3-display)) == 0 or die "$ME: не удалось остановить службу mc3-display\n";
+		$service_stopped = 1;
+	}
+	$opt{q{level-file}} = '/nonexistent/level';    # уровень демонстрации - не для mc3-display-alarm: никаких уведомлений «критично»
+}
+END { if ($service_stopped) { print "→ systemctl start mc3-display\n"; system(qw(systemctl start mc3-display)) } }
+
 my $dev = $opt{device} // find_device()
 	// die "$ME: устройство 0416:8001 не найдено (кулер подключён к USB?)\n";
 open my $fh, '+<:raw', $dev
@@ -111,16 +127,119 @@ if ($opt{once} || $opt{test}) {
 	exit 0;
 }
 
+# Порог сирены: предел самих датчиков модулей (temp1_crit, у DDR5 - 85 °C) минус запас --alarm-margin (5): сирена - заранее,
+# а не на пределе. Не прочитался - 80. Уровень тревоги - в --level-file: его читает mc3-display-alarm (звук, уведомления).
+$opt{alarm} //= (dimm_crit() // 85) - $opt{q{alarm-margin}};
+
+# Звук - пищалка платы (драйвер pcspkr, событие EV_SND/SND_TONE): работает без входа пользователя и без колонок. --sound
+# auto - если пищалка доступна, off - молча. Нет пищалки - звук даёт mc3-display-alarm в сеансе пользователя (PipeWire).
+my $spk = $opt{sound} eq q{off} ? undef : open_speaker();
+my $next_beep = 0;
+$SIG{TERM} = $SIG{INT} = sub { tone(0); exit 0 };    # exit - и END запустит службу после --demo
+
+if ($opt{demo}) {
+	for my $t (45, 55, 70, 82) {
+		my $until = time + 3;
+		printf "%d °C — %s\n", $t, { ok => 'зелёный', warn => 'оранжевый', crit => 'красный, писк', alarm => 'мигает, сирена' }->{level($t)};
+		tick('temp', $t) while time < $until;
+	}
+	tone(0);
+	exit 0;
+}
+
 while (1) {
 	for my $step (@plan) {
 		my ($m, $sec) = @$step;
 		my $until = time + (@plan > 1 ? $sec : 0);
 
-		do {
-			show_mode($fh, $m);
-			sleep $opt{interval};
-		} while (time < $until);
+		do { tick($m, $opt{q{fake-temp}} // ram_temp()) } while (time < $until);
 	}
+}
+
+# Один шаг: уровень, файл уровня, дисплей и звук; около --interval секунд.
+sub tick {
+	my ($m, $t) = @_;
+			my $lvl = level($t);
+			write_level($lvl, $t);
+
+			if ($lvl eq q{alarm}) {    # от порога сирены: красная температура мигает, пищалка воет (тон 700 ↔ 1400 Гц)
+				for (1 .. 2 * $opt{interval}) {
+					show_temp($fh, $t);
+					tone(700);
+					sleep 0.25;
+					show($fh, [(0) x $N], [0, 0, 0]);
+					tone(1400);
+					sleep 0.25;
+				}
+			}
+			else {
+				tone(0);
+				if ($lvl eq q{crit} && time >= $next_beep) {    # от --crit - короткий писк раз в --beep-every секунд
+					tone(1000);
+					sleep 0.15;
+					tone(0);
+					$next_beep = time + $opt{q{beep-every}};
+				}
+				show_mode($fh, $lvl eq q{crit} ? q{temp} : $m);    # от --crit - только температура, без перебора режимов
+				sleep $opt{interval};
+			}
+}
+
+sub level {    # none, ok, warn, crit, alarm - по тому же округлённому числу, что на экране
+	my ($t) = @_;
+	return q{none} unless defined $t;
+	my $v = int($t + 0.5);
+
+	return $v >= $opt{alarm} ? q{alarm} : $v >= $opt{crit} ? q{crit} : $v >= $opt{warn} ? q{warn} : q{ok};
+}
+
+sub write_level {    # одна строка, запись через временный файл и rename - читатель не увидит половину
+	my ($lvl, $t) = @_;
+	my $f = $opt{q{level-file}};
+	(my $dir = $f) =~ s{/[^/]+$}{};
+	return unless -d $dir && -w _;
+	open my $o, '>', "$f.tmp" or return;
+	printf {$o} "level=%s temp=%s warn=%s crit=%s alarm=%s beeper=%s time=%d\n", $lvl, $t // q{-}, @opt{qw(warn crit alarm)},
+		$spk ? q{pcspkr} : q{none}, time;
+	close $o;
+	rename "$f.tmp", $f;
+}
+
+sub open_speaker {    # устройство событий пищалки: /dev/input/by-path/*pcspkr*, иначе по имени «PC Speaker»
+	my ($dev) = glob '/dev/input/by-path/*pcspkr-event-spkr';
+	if (!$dev) {
+		for my $e (glob '/sys/class/input/event*') {
+			open my $n, '<', "$e/device/name" or next;
+			chomp(my $name = <$n> // '');
+			if ($name eq 'PC Speaker') { ($dev = $e) =~ s{.*/}{/dev/input/}; last }
+		}
+	}
+	return unless $dev;
+	open my $h, '>:raw', $dev or return;
+	$h->autoflush(1);
+
+	return $h;
+}
+
+sub tone {    # input_event: время (16 байт, ядро ставит само), тип EV_SND=0x12, код SND_TONE=0x02, значение - Гц (0 - тишина)
+	my ($hz) = @_;
+	return unless $spk;
+	syswrite $spk, pack('x16 S S l', 0x12, 0x02, $hz);
+}
+
+sub dimm_crit {    # наименьший предел temp1_crit среди модулей DDR5, °C
+	my $min;
+	for my $h (glob '/sys/class/hwmon/hwmon*') {
+		open my $n, '<', "$h/name" or next;
+		chomp(my $name = <$n> // '');
+		next unless $name eq 'spd5118' && open my $c, '<', "$h/temp1_crit";
+		my $v = <$c>;
+		next unless defined $v && $v =~ /^\d+/;
+		$v /= 1000;
+		$min = $v if !defined $min || $v < $min;
+	}
+
+	return $min;
 }
 
 # Показать режим; вернуть то, что показано, - для --once.
@@ -285,7 +404,10 @@ mc3-display [--once | --test | --value N] [--interval СЕК] [--warn N] [--crit
 
 Раз в секунду берёт наибольшую температуру модулей DDR5 (датчики spd5118) и выводит её на 7-сегментный дисплей кулера
 (три цифры и «C»). Вместо температуры или по кругу с ней - занятую память (ГБ) и рабочую частоту памяти
-(МТ/с): для них у дисплея есть свои значки «G» и «MT». Цвет: зелёный - ниже --warn, оранжевый - от --warn, красный - от --crit; нет данных - «---» синим.
+(МТ/с): для них у дисплея есть свои значки «G» и «MT».
+
+Перегрев: от --warn (50 °C) цифры оранжевые, от --crit (65) красные и пищалка платы коротко пищит раз в 2,5 с, от
+--alarm (предел датчиков минус 5, то есть 80) цифры мигают и пищалка воет без перерыва, пока память не остынет. Цвет: зелёный - ниже --warn, оранжевый - от --warn, красный - от --crit; нет данных - «---» синим.
 Дисплей сам ничего не измеряет: пока программа ничего не шлёт, сегменты бегут по кругу.
 
 Протокол - 64-байтные отчёты HID: заголовок DA DB DC DD, команда 2, длина, затем RGB на каждый из 31 светодиода
@@ -307,6 +429,23 @@ mc3-display [--once | --test | --value N] [--interval СЕК] [--warn N] [--crit
 
 =item B<--write-mem-speed> ФАЙЛ - прочитать частоту из DMI (dmidecode, нужен root), записать в ФАЙЛ и выйти - так служба
 готовит её для основного процесса без прав. Частота не меняется до перезагрузки: её выставляет BIOS.
+
+=item B<--alarm> N - порог сирены, °C (по умолчанию - предел датчиков модулей temp1_crit, у DDR5 85, минус
+B<--alarm-margin> 5, то есть 80). От него: красная температура мигает, пищалка платы воет, режимы по кругу не
+перебираются.
+
+=item B<--beep-every> СЕК - от B<--crit> (65): короткий писк раз в СЕК (по умолчанию 2,5); показывается только температура.
+
+=item B<--sound> auto|off - звук пищалкой платы (драйвер pcspkr): auto - если она доступна (по умолчанию), off - без
+звука. Нет пищалки - звук даёт mc3-display-alarm в сеансе пользователя (PipeWire), если он запущен.
+
+=item B<--level-file> ФАЙЛ - куда писать уровень тревоги для mc3-display-alarm (по умолчанию /run/mc3-display/level).
+
+=item B<--fake-temp> N - считать температуру равной N (проверка уровней, мигания и звука без нагрева).
+
+=item B<--demo> - показать все уровни по 3 с: 45 °C (зелёный), 55 (оранжевый), 70 (красный, писк), 82 (мигает, сирена) и
+выйти. Если работает служба mc3-display, на время останавливает её и потом запускает снова - нужен root:
+sudo mc3-display --demo. Уведомлений mc3-display-alarm демонстрация не вызывает.
 
 =item B<--once> - показать текущее значение режима один раз и выйти.
 

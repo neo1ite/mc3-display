@@ -1,0 +1,179 @@
+#!/usr/bin/perl
+# mc3-display-alarm - звук и уведомления к mc3-display в сеансе пользователя: системная служба mc3-display пишет уровень
+# тревоги в /run/mc3-display/level, а до звука сеанса (PipeWire, PulseAudio) достаёт только процесс пользователя.
+use strict;
+use warnings;
+use utf8;
+use open qw(:std :encoding(UTF-8));
+use Getopt::Long qw(:config no_ignore_case bundling);
+use Pod::Usage;
+use Time::HiRes qw(sleep time);
+use File::Temp qw(tempdir);
+use feature qw(state);
+
+our $VERSION = q{1.0.1};
+(my $ME = $0) =~ s{.*/}{};
+
+my %opt = (q{level-file} => q{/run/mc3-display/level}, q{beep-every} => 2.5, volume => 60, sound => 1, notify => 1);
+GetOptions(\%opt, 'help|h', 'usage', 'version|V', 'level-file=s', 'beep-every=f', 'volume=i', 'sound!', 'notify!', 'force',
+	'test=s')
+	or pod2usage(-verbose => 99, -sections => [q{СИНТАКСИС}], -exitval => 2, -output => \*STDERR);
+pod2usage(-verbose => 2, -exitval => 0, -noperldoc => 1) if $opt{help};
+pod2usage(-verbose => 99, -sections => [q{СИНТАКСИС}], -exitval => 0) if $opt{usage};
+if ($opt{version}) {
+	print "$ME $VERSION\nCopyright (C) 2026 Sergey Kovalev\n",
+		"This is free software; you can redistribute it and/or modify it under\n",
+		"the same terms as the Perl 5 programming language system itself.\n";
+	exit 0;
+}
+$opt{volume} = 0 if $opt{volume} < 0;
+$opt{volume} = 100 if $opt{volume} > 100;
+
+my ($player) = grep { system("command -v $_->[0] >/dev/null 2>&1") == 0 } (['pw-play'], ['paplay'], ['aplay', '-q']);
+warn "$ME: нет pw-play, paplay или aplay — звука не будет (sudo apt install pipewire-bin)\n" if $opt{sound} && !$player;
+my $notifier = system('command -v notify-send >/dev/null 2>&1') == 0;
+
+# Звуки - генерируются здесь, без файлов: писк - 0,15 с на 1000 Гц; сирена - 1 с, тон скользит 600 → 1400 → 600 Гц.
+my $dir = tempdir("mc3-alarm-XXXXXX", TMPDIR => 1, CLEANUP => 1);
+my %WAV = (beep => "$dir/beep.wav", siren => "$dir/siren.wav");
+write_wav($WAV{beep}, 0.15, sub { 1000 });
+write_wav($WAV{siren}, 1.0, sub { my $x = $_[0]; 600 + 800 * (1 - abs(2 * $x - 1)) });
+
+if (defined $opt{test}) {    # проверка: --test beep|siren - сыграть и выйти
+	$WAV{$opt{test}} or die "$ME: --test beep или siren\n";
+	play($opt{test});
+	print "сыграно: $opt{test}\n";
+	exit 0;
+}
+
+my ($last, $next_beep) = (q{}, 0);
+while (1) {
+	my %s = read_level();
+	my $lvl = $s{level} // q{none};
+	if ($lvl ne $last) {
+		notify(\%s, $last) if $opt{notify} && $notifier;
+		$last = $lvl;
+	}
+	# Звук - только если у системной службы нет пищалки платы (beeper=none) или --force: иначе выли бы оба.
+	my $mine = $opt{force} || ($s{beeper} // q{none}) eq q{none};
+	if ($lvl eq q{alarm} && $mine) {
+		play(q{siren});    # без перерыва, пока уровень не упадёт; play ждёт конца звука - около 1 с
+		next;
+	}
+	if ($lvl eq q{crit} && $mine && time >= $next_beep) {
+		play(q{beep});
+		$next_beep = time + $opt{q{beep-every}};
+	}
+	sleep 0.25;
+}
+
+sub read_level {    # уровень устарел (служба встала дольше 10 с) - считается неизвестным: старая тревога не воет вечно
+	open my $h, '<', $opt{q{level-file}} or return;
+	my $line = <$h> // return;
+	my %s = $line =~ /(\w+)=(\S+)/g;
+
+	return (defined $s{time} && time - $s{time} <= 10) ? %s : ();
+}
+
+sub play {
+	my ($what) = @_;
+	return unless $opt{sound} && $player;
+	my @cmd = (@$player, ($player->[0] eq 'pw-play' ? ("--volume=" . $opt{volume} / 100) : ()), $WAV{$what});
+	system { $cmd[0] } @cmd;
+}
+
+sub notify {    # только о тревоге (crit, alarm) и «в норме» после неё; одно и то же - не чаще раза в 5 минут (температура
+	# у порога пляшет: под нагрузкой память держится у 50-52 °C, и уведомление на каждый переход надоедало бы)
+	my ($s, $was) = @_;
+	my $t = defined $s->{temp} && $s->{temp} =~ /^[\d.]+$/ ? int($s->{temp} + 0.5) : q{?};
+	my $lvl = $s->{level} // q{};
+	my $m;
+	if ($lvl eq q{alarm})                      { $m = [q{critical}, "Память $t °C — критично!", "От $s->{alarm} °C — предел модулей близко. Остановите нагрузку."] }
+	elsif ($lvl eq q{crit})                    { $m = [q{critical}, "Память $t °C — горячо", "От $s->{crit} °C."] }
+	elsif ($was =~ /^(crit|alarm)$/ && $lvl =~ /^(ok|warn)$/) { $m = [q{normal}, "Память $t °C — тревога снята", q{}]; $lvl = q{calm} }
+	return unless $m;
+	state %sent;
+	return if ($sent{$lvl} // 0) > time - 300 && !($lvl eq q{calm} && $was eq q{alarm});    # после сирены «снята» - всегда
+	$sent{$lvl} = time;
+	system('notify-send', '-u', $m->[0], '-a', 'mc3-display', $m->[1], $m->[2]);
+}
+
+sub write_wav {    # 16 бит, моно, 44,1 кГц; $freq->(доля времени 0..1) — частота, Гц; края сглажены 5 мс - без щелчков
+	my ($file, $sec, $freq) = @_;
+	my $rate = 44100;
+	my $n = int($sec * $rate);
+	my ($phase, $data) = (0, q{});
+	for my $i (0 .. $n - 1) {
+		$phase += 2 * 3.14159265358979 * $freq->($i / $n) / $rate;
+		my $edge = 0.005 * $rate;
+		my $env = $i < $edge ? $i / $edge : $n - $i < $edge ? ($n - $i) / $edge : 1;
+		$data .= pack 's<', int(sin($phase) * 26000 * $env);
+	}
+	open my $o, '>:raw', $file or die "$ME: $file: $!\n";
+	print {$o} 'RIFF', pack('V', 36 + length $data), 'WAVEfmt ', pack('VvvVVvv', 16, 1, 1, $rate, 2 * $rate, 2, 16),
+		'data', pack('V', length $data), $data;
+	close $o;
+}
+
+__END__
+
+=encoding utf8
+
+=head1 НАЗВАНИЕ
+
+mc3-display-alarm - звук и уведомления о перегреве памяти к mc3-display (в сеансе пользователя)
+
+=head1 СИНТАКСИС
+
+mc3-display-alarm [--beep-every СЕК] [--volume %] [--no-sound] [--no-notify] [--level-file ФАЙЛ] [--test beep|siren]
+
+=head1 ОПИСАНИЕ
+
+Системная служба mc3-display показывает температуру памяти на дисплее кулера и раз в секунду пишет уровень тревоги в
+/run/mc3-display/level. Звук сеанса (PipeWire, PulseAudio) доступен только процессу пользователя - поэтому звук и
+уведомления на рабочий стол даёт эта программа, служба пользователя mc3-display-alarm.
+
+  уровень crit  (от --crit mc3-display, 65 °C)  - короткий писк раз в --beep-every секунд;
+  уровень alarm (предел датчиков минус 5, 80 °C) - сирена без перерыва, пока память не остынет;
+  уведомления на рабочий стол (notify-send) - только о тревоге (crit, alarm) и «тревога снята» после неё; одно и то
+  же - не чаще раза в 5 минут (у порога температура пляшет).
+
+Основной звук даёт сама служба mc3-display - пищалкой платы (pcspkr), без входа пользователя; эта программа звучит,
+только если пищалки нет (в /run/mc3-display/level - beeper=none), уведомления даёт всегда. Звуки создаются программой (без файлов); проигрывает pw-play, иначе paplay или aplay. Если служба mc3-display молчит
+дольше 10 с, уровень считается неизвестным - старая тревога не звучит вечно.
+
+=head1 КЛЮЧИ
+
+=over
+
+=item B<--beep-every> СЕК - период писка на уровне crit (по умолчанию 2,5).
+
+=item B<--volume> % - громкость 0-100 (по умолчанию 60; для pw-play).
+
+=item B<--no-sound>, B<--no-notify> - без звука, без уведомлений.
+
+=item B<--level-file> ФАЙЛ - откуда читать уровень (по умолчанию /run/mc3-display/level).
+
+=item B<--force> - звучать и тогда, когда у системной службы есть пищалка платы.
+
+=item B<--test> beep|siren - сыграть писк или сирену и выйти.
+
+=item B<-h>, B<--help>; B<--usage>; B<-V>, B<--version>.
+
+=back
+
+=head1 КОД ВОЗВРАТА
+
+0 - --test сыгран или служба остановлена; 2 - неверный ключ.
+
+=head1 ФАЙЛЫ
+
+/run/mc3-display/level - уровень от mc3-display; /usr/lib/systemd/user/mc3-display-alarm.service - служба (из пакета
+включена для всех пользователей).
+
+=head1 LICENSE
+
+This is free software; you can redistribute it and/or modify it under the same terms as the Perl 5 programming
+language system itself.
+
+=cut

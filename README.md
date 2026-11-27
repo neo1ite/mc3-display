@@ -31,6 +31,22 @@ priority, CPU ≤ 5 %, memory ≤ 64 MB. The memory speed is read from DMI (root
 and handed to the unprivileged process via `/run/mc3-display/mem-speed` — it cannot change until a reboot, the BIOS
 sets it.
 
+## Overheat
+
+| RAM temperature | Display | Sound |
+|---|---|---|
+| below 50 °C | green | — |
+| from 50 | orange | — |
+| from 65 | red | short beep every 2.5 s |
+| from 80 (the modules' limit 85 minus 5) | red, **blinking** | **siren** until it cools down |
+
+Check it without heating: `sudo mc3-display --demo` (all four levels, 3 s each).
+
+Sound comes from the motherboard **PC speaker** (`pcspkr`; the package loads the driver at boot — Ubuntu blacklists
+only its autoload — and gives the service write access to that device only), so it works without a user login.
+`mc3-display-alarm` (user service) shows desktop notifications and plays the sound through PipeWire/PulseAudio
+when there is no PC speaker.
+
 ## Options
 
 ```
@@ -42,7 +58,9 @@ MC3_OPTS="--cycle temp:8,mem:3,freq:3"   # temperature 8 s, used memory 3 s, mem
 |---|---|
 | `--mode temp\|mem\|freq` | what to show (default `temp`) |
 | `--cycle MODE:SEC,...` | modes in a loop |
-| `--warn N`, `--crit N` | colour thresholds, °C (50, 65) |
+| `--warn N`, `--crit N` | colour thresholds, °C (50, 65); from crit — a beep every 2.5 s |
+| `--alarm N` | siren and blinking, °C (default: the modules' limit minus 5 = 80) |
+| `--sound auto\|off` | PC speaker sound |
 | `--brightness %` | 0–100 |
 | `--rotate` | the cooler is mounted upside down |
 | `--once`, `--test`, `--icons`, `--text STR` | one-shot checks (stop the service first: one device) |

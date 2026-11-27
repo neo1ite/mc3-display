@@ -1,6 +1,7 @@
 # System service: runs from boot, without a user login. Started as soon as udev sees the cooler (60-thermalright-mc3.rules:
 # SYSTEMD_WANTS) and at boot (multi-user.target). Unprivileged: a dynamic user, access only to hidraw and read-only /sys;
-# low priority - the load is negligible (one poll a second). Memory speed for the freq mode is read once from DMI as root
+# low priority - the load is negligible (one poll a second). Overheat: beeps and a siren through the motherboard PC speaker
+# (pcspkr, loaded by /usr/lib/modules-load.d/mc3-display.conf; udev gives plugdev write access to that device only). Memory speed for the freq mode is read once from DMI as root
 # (ExecStartPre with "+"), the main process reads it from /run/mc3-display/mem-speed.
 [Unit]
 Description=RAM temperature on the Thermalright MC-3 Digital cooler display
@@ -18,6 +19,7 @@ DynamicUser=yes
 SupplementaryGroups=plugdev
 DevicePolicy=closed
 DeviceAllow=char-hidraw rw
+DeviceAllow=char-input rw
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
