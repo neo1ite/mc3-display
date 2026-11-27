@@ -8,7 +8,7 @@ use Getopt::Long qw(:config no_ignore_case bundling);
 use Pod::Usage;
 use Time::HiRes qw(sleep time);
 
-our $VERSION = q{1.6.2};
+our $VERSION = q{1.6.3};
 (my $ME = $0) =~ s{.*/}{};    # имя, под которым запущен (mc3-display из пакета или из клона)
 
 my %opt = (rotate => 0, interval => 1, brightness => 100, warn => 50, crit => 65, q{alarm-margin} => 5, mode => q{temp},
@@ -139,7 +139,8 @@ $SIG{TERM} = $SIG{INT} = sub { tone(0); exit 0 };    # exit - и END запус�
 
 if ($opt{demo}) {
 	for my $t (45, 55, 70, 82) {
-		my $until = time + 3;
+		# на уровне crit - дольше, чтобы прозвучало не меньше трёх писков и было слышно паузу --beep-every между ними
+		my $until = time + (level($t) eq q{crit} ? 2 * $opt{q{beep-every}} + 1 : 3);
 		printf "%d °C — %s\n", $t, { ok => 'зелёный', warn => 'оранжевый', crit => 'красный, писк', alarm => 'мигает, сирена' }->{level($t)};
 		tick('temp', $t) while time < $until;
 	}
@@ -443,7 +444,8 @@ B<--alarm-margin> 5, то есть 80). От него: красная темпе
 
 =item B<--fake-temp> N - считать температуру равной N (проверка уровней, мигания и звука без нагрева).
 
-=item B<--demo> - показать все уровни по 3 с: 45 °C (зелёный), 55 (оранжевый), 70 (красный, писк), 82 (мигает, сирена) и
+=item B<--demo> - показать все уровни: 45 °C (зелёный), 55 (оранжевый) и 82 (мигает, сирена) - по 3 с, 70 (красный, писк)
+- 2 × --beep-every + 1 с, чтобы прозвучало три писка с паузой между ними; и
 выйти. Если работает служба mc3-display, на время останавливает её и потом запускает снова - нужен root:
 sudo mc3-display --demo. Уведомлений mc3-display-alarm демонстрация не вызывает.
 

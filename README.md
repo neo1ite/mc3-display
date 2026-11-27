@@ -40,7 +40,7 @@ sets it.
 | from 65 | red | short beep every 2.5 s |
 | from 80 (the modules' limit 85 minus 5) | red, **blinking** | **siren** until it cools down |
 
-Check it without heating: `sudo mc3-display --demo` (all four levels, 3 s each).
+Check it without heating: `sudo mc3-display --demo` (all four levels: 3 s each, the beep level 6 s).
 
 Sound comes from the motherboard **PC speaker** (`pcspkr`; the package loads the driver at boot — Ubuntu blacklists
 only its autoload — and gives the service write access to that device only), so it works without a user login.

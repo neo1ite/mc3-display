@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.6.3 — 2026-11-27
+
+- `--demo`: the crit level lasts 2 × `--beep-every` + 1 s (6 s) — three beeps, the pause between them is audible.
+
 ## 1.6.2 — 2026-11-27
 
 - `--fake-temp` and `--demo` now reach the display below the siren level: the display mode read the real temperature
