@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.6.2 — 2026-11-27
+
+- `--fake-temp` and `--demo` now reach the display below the siren level: the display mode read the real temperature
+  again, so the demo showed the real value instead of 45, 55 and 70 °C (sound and level were right).
+- The beep at the crit level lasts 0.3 s (was 0.15 s — easy to miss).
+
 ## 1.6.1 — 2026-11-27
 
 - Notifications only on alarm (from crit and from the siren threshold) and «alarm cleared» after it, the same one at

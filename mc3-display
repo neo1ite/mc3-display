@@ -8,7 +8,7 @@ use Getopt::Long qw(:config no_ignore_case bundling);
 use Pod::Usage;
 use Time::HiRes qw(sleep time);
 
-our $VERSION = q{1.6.1};
+our $VERSION = q{1.6.2};
 (my $ME = $0) =~ s{.*/}{};    # имя, под которым запущен (mc3-display из пакета или из клона)
 
 my %opt = (rotate => 0, interval => 1, brightness => 100, warn => 50, crit => 65, q{alarm-margin} => 5, mode => q{temp},
@@ -123,7 +123,7 @@ if (defined $opt{value}) {
 }
 
 if ($opt{once} || $opt{test}) {
-	printf "%s: %s\n", $dev, show_mode($fh, $plan[0][0]);
+	printf "%s: %s\n", $dev, show_mode($fh, $plan[0][0], $opt{q{fake-temp}});
 	exit 0;
 }
 
@@ -176,11 +176,11 @@ sub tick {
 				tone(0);
 				if ($lvl eq q{crit} && time >= $next_beep) {    # от --crit - короткий писк раз в --beep-every секунд
 					tone(1000);
-					sleep 0.15;
+					sleep 0.3;
 					tone(0);
 					$next_beep = time + $opt{q{beep-every}};
 				}
-				show_mode($fh, $lvl eq q{crit} ? q{temp} : $m);    # от --crit - только температура, без перебора режимов
+				show_mode($fh, $lvl eq q{crit} ? q{temp} : $m, $t);    # от --crit - только температура, без перебора режимов
 				sleep $opt{interval};
 			}
 }
@@ -244,7 +244,7 @@ sub dimm_crit {    # наименьший предел temp1_crit среди м�
 
 # Показать режим; вернуть то, что показано, - для --once.
 sub show_mode {
-	my ($fh, $m) = @_;
+	my ($fh, $m, $t_given) = @_;    # $t_given - уже измеренная (или подменённая --fake-temp) температура
 
 	if ($m eq q{mem}) {
 		my ($used, $total) = mem_used();
@@ -261,7 +261,7 @@ sub show_mode {
 
 		return defined $mts ? "частота памяти $mts МТ/с" : "частота памяти неизвестна ($opt{q{freq-file}} нет; --freq N)";
 	}
-	my $t = ram_temp();
+	my $t = $t_given // ram_temp();
 	show_temp($fh, $t);
 
 	return defined $t ? "$t °C" : 'нет данных';
