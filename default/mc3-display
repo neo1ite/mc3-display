@@ -1,0 +1,6 @@
+# Options for the mc3-display service (man mc3-display). After a change: sudo systemctl restart mc3-display
+# Examples:
+#   MC3_OPTS="--mode temp"                       # RAM temperature only (default)
+#   MC3_OPTS="--cycle temp:8,mem:3,freq:3"       # temperature 8 s, used memory 3 s, memory speed 3 s, in a loop
+#   MC3_OPTS="--warn 50 --crit 65 --brightness 60"
+MC3_OPTS=""

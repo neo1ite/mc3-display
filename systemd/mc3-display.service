@@ -1,0 +1,37 @@
+# System service: runs from boot, without a user login. Started as soon as udev sees the cooler (60-thermalright-mc3.rules:
+# SYSTEMD_WANTS) and at boot (multi-user.target). Unprivileged: a dynamic user, access only to hidraw and read-only /sys;
+# low priority - the load is negligible (one poll a second). Memory speed for the freq mode is read once from DMI as root
+# (ExecStartPre with "+"), the main process reads it from /run/mc3-display/mem-speed.
+[Unit]
+Description=RAM temperature on the Thermalright MC-3 Digital cooler display
+Documentation=man:mc3-display(1)
+After=systemd-udevd.service
+
+[Service]
+EnvironmentFile=-/etc/default/mc3-display
+RuntimeDirectory=mc3-display
+ExecStartPre=-+/usr/bin/mc3-display --write-mem-speed /run/mc3-display/mem-speed
+ExecStart=/usr/bin/mc3-display $MC3_OPTS
+Restart=always
+RestartSec=5
+DynamicUser=yes
+SupplementaryGroups=plugdev
+DevicePolicy=closed
+DeviceAllow=char-hidraw rw
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=
+Nice=10
+IOSchedulingClass=idle
+CPUQuota=5%
+MemoryMax=64M
+
+[Install]
+WantedBy=multi-user.target

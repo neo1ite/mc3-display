@@ -1,0 +1,11 @@
+mc3-display — Copyright (C) 2026 Sergey Kovalev
+
+This is free software; you can redistribute it and/or modify it under the same terms as the Perl 5 programming
+language system itself, that is, under the terms of either:
+
+  a) the GNU General Public License as published by the Free Software Foundation; either version 1, or (at your
+     option) any later version: https://www.gnu.org/licenses/old-licenses/gpl-1.0.html
+
+  b) the "Artistic License": https://dev.perl.org/licenses/artistic.html
+
+On Debian systems the full texts are in /usr/share/common-licenses/GPL-1 and /usr/share/common-licenses/Artistic.

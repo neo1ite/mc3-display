@@ -1,0 +1,369 @@
+#!/usr/bin/perl
+# Дисплей кулера памяти Thermalright MC-3 Digital (USB HID 0416:8001): температура модулей ОЗУ, цвет по порогам.
+use strict;
+use warnings;
+use utf8;
+use open qw(:std :encoding(UTF-8));
+use Getopt::Long qw(:config no_ignore_case bundling);
+use Pod::Usage;
+use Time::HiRes qw(sleep time);
+
+our $VERSION = q{1.5.0};
+(my $ME = $0) =~ s{.*/}{};    # имя, под которым запущен (mc3-display из пакета или из клона)
+
+my %opt = (rotate => 0, interval => 1, brightness => 100, warn => 50, crit => 65, mode => q{temp},
+	q{freq-file} => q{/run/mc3-display/mem-speed});
+GetOptions(\%opt, 'help|h', 'usage', 'version|V', 'mode=s', 'cycle=s', 'freq=i', 'freq-file=s', 'write-mem-speed=s', "once", "test", "icons", "rotate!", "text=s", "dot", 'value=i', 'handshake', 'device=s',
+	'interval=f', 'brightness=i', 'warn=i', 'crit=i')
+	or pod2usage(-verbose => 99, -sections => [q{СИНТАКСИС}], -exitval => 2, -output => \*STDERR);
+pod2usage(-verbose => 2, -exitval => 0, -noperldoc => 1) if $opt{help};
+pod2usage(-verbose => 99, -sections => [q{СИНТАКСИС}], -exitval => 0) if $opt{usage};
+if ($opt{version}) {
+	print "$ME $VERSION\nCopyright (C) 2026 Sergey Kovalev\n",
+		"This is free software; you can redistribute it and/or modify it under\n",
+		"the same terms as the Perl 5 programming language system itself.\nАвтор: Sergey Kovalev.\n";
+	exit 0;
+}
+
+# Раскладка LC1 (PM=128): логические номера 0 — значок SSD, 1 — «MHz», 2 — «G»; три цифры и знак единиц по 7 сегментов
+# в порядке a..g. Провод: физический светодиод i горит цветом логического REMAP[i].
+my @DIGITS = ([3 .. 9], [10 .. 16], [17 .. 23]);
+my @UNIT   = (24 .. 30);
+my @REMAP  = (2, 1, 26, 27, 28, 30, 25, 24, 0, 29, 19, 20, 21, 23, 18, 17, 22, 12, 13, 14, 16, 11, 10, 15,
+	5, 6, 7, 9, 4, 3, 8);
+my %SEG = ('0' => 'abcdef', '1' => 'bc', '2' => 'abdeg', '3' => 'abcdg', '4' => 'bcfg', '5' => 'acdfg',
+	'6' => 'acdefg', '7' => 'abc', '8' => 'abcdefg', '9' => 'abcdfg', ' ' => '', 'C' => 'adef', '-' => 'g');
+my $N = 31;
+
+# Знакоместа слева направо, как их видит человек при штатной установке; при повороте кулера на 180° (--rotate) порядок знакомест обратный, а сегменты меняются местами: a<->d, b<->e, c<->f.
+my @POS = ($DIGITS[0], $DIGITS[1], $DIGITS[2], \@UNIT);
+my %ROT = (a => q{d}, b => q{e}, c => q{f}, d => q{a}, e => q{b}, f => q{c}, g => q{g});
+
+# Частота памяти (МТ/с) - из DMI, а его читает только root: системная служба один раз при старте пишет её в файл
+# (ExecStartPre=+mc3-display --write-mem-speed ФАЙЛ), основной процесс читает файл без прав. Частота не меняется до
+# перезагрузки - её выставляет BIOS.
+if (defined $opt{q{write-mem-speed}}) {
+	my $mts = dmi_mem_speed() // die "$ME: частота памяти в DMI не найдена (dmidecode -t 17, нужен root)\n";
+	open my $o, '>', $opt{q{write-mem-speed}} or die "$ME: $opt{q{write-mem-speed}}: $!\n";
+	print {$o} "$mts\n";
+	close $o;
+	print "частота памяти $mts МТ/с → $opt{q{write-mem-speed}}\n";
+	exit 0;
+}
+
+# Что показывать: --mode (temp, mem, freq) или по кругу --cycle temp:8,mem:3,freq:3 (режим:секунды).
+my %MODES = (temp => 1, mem => 1, freq => 1);
+my @plan;
+for my $item (split /,/, $opt{cycle} // "$opt{mode}:0") {
+	my ($m, $s) = $item =~ /^(\w+)(?::(\d+))?$/ or die "$ME: неверный элемент --cycle «$item» (нужно режим:секунды)\n";
+	$MODES{$m} or die "$ME: неизвестный режим «$m» (temp, mem, freq)\n";
+	push @plan, [$m, $s // 5];
+}
+my $dev = $opt{device} // find_device()
+	// die "$ME: устройство 0416:8001 не найдено (кулер подключён к USB?)\n";
+open my $fh, '+<:raw', $dev
+	or die "$ME: нет доступа к $dev: $! → правило udev (см. --help, раздел ФАЙЛЫ)\n";
+binmode $fh;
+
+if ($opt{handshake}) {
+	sleep 0.05;
+	send_report($fh, pack('C4 x8 C x51', 0xDA, 0xDB, 0xDC, 0xDD, 1));
+	sleep 0.2;
+	my $got = sysread_timeout($fh, 1.0);
+	print defined $got ? 'ответ: ' . join(' ', map { sprintf '%02X', $_ } unpack('C*', $got)) . "\n"
+		: "ответа нет (прошивка отвечает на приветствие один раз после включения питания)\n";
+}
+
+if ($opt{icons}) {
+	my @name = ('значок 0 (в программе Thermalright — «SSD»: знак градуса при показе температуры)', 'значок 1 (в программе — «MTNO»: частота памяти)', 'значок 2 (в программе — «GNO»: занятая память, ГБ)');
+
+	for my $i (0 .. 2) {
+		my @m = (0) x $N;
+		$m[$i] = 1;
+		show($fh, \@m, [255, 255, 255]);
+		print "$name[$i] — 4 с\n";
+		sleep 4;
+	}
+
+	exit 0;
+}
+
+if (defined $opt{text}) {
+	show($fh, render($opt{text}, $opt{dot} ? [0] : []), [255, 255, 255]);
+	printf "«%s»%s, поворот %s\n", $opt{text}, $opt{dot} ? q{ + знак градуса} : q{}, $opt{rotate} ? 'на 180°' : 'нет';
+	exit 0;
+}
+
+if ($opt{test}) {
+	show($fh, [(1) x $N], [255, 255, 255]);
+	print "все 31 сегмент горят белым 3 с\n";
+	sleep 3;
+}
+
+if (defined $opt{value}) {
+	show_temp($fh, $opt{value});
+	printf "%s: %s °C\n", $dev, $opt{value};
+	exit 0;
+}
+
+if ($opt{once} || $opt{test}) {
+	printf "%s: %s\n", $dev, show_mode($fh, $plan[0][0]);
+	exit 0;
+}
+
+while (1) {
+	for my $step (@plan) {
+		my ($m, $sec) = @$step;
+		my $until = time + (@plan > 1 ? $sec : 0);
+
+		do {
+			show_mode($fh, $m);
+			sleep $opt{interval};
+		} while (time < $until);
+	}
+}
+
+# Показать режим; вернуть то, что показано, - для --once.
+sub show_mode {
+	my ($fh, $m) = @_;
+
+	if ($m eq q{mem}) {
+		my ($used, $total) = mem_used();
+		my $v = defined $used ? int($used + 0.5) : undef;
+		my $share = defined $used ? $used / $total : 0;
+		my $rgb = !defined $v ? [0, 0, 255] : $share >= 0.9 ? [255, 0, 0] : $share >= 0.7 ? [255, 160, 0] : [0, 255, 0];
+		show($fh, render(defined $v ? sprintf('%3d ', $v > 999 ? 999 : $v) : '--- ', [2]), $rgb);    # значок 2 - «G»
+
+		return defined $v ? "занято $v ГБ" : 'нет данных о памяти';
+	}
+	if ($m eq q{freq}) {
+		my $mts = mem_speed();
+		show($fh, render(defined $mts ? sprintf('%4d', $mts > 9999 ? 9999 : $mts) : '----', [1]), defined $mts ? [0, 200, 255] : [0, 0, 255]);    # значок 1 - «MT»
+
+		return defined $mts ? "частота памяти $mts МТ/с" : "частота памяти неизвестна ($opt{q{freq-file}} нет; --freq N)";
+	}
+	my $t = ram_temp();
+	show_temp($fh, $t);
+
+	return defined $t ? "$t °C" : 'нет данных';
+}
+
+sub show_temp {
+	my ($fh, $t) = @_;
+	my $text = '---C';
+	my $v;    # цвет — по тому же округлённому числу, что на экране: иначе 49,5 °C видно как «50», а цвет ещё зелёный
+
+	if (defined $t) {
+		$v = $t < 0 ? 0 : $t > 999 ? 999 : int($t + 0.5);
+		$text = sprintf '%3dC', $v;
+	}
+	my $rgb = !defined $v ? [0, 0, 255] : $v >= $opt{crit} ? [255, 0, 0] : $v >= $opt{warn} ? [255, 160, 0] : [0, 255, 0];
+	show($fh, render($text, defined $t ? [0] : []), $rgb);    # значок 0 — знак градуса перед «C»
+}
+
+sub render {    # 4 знака слева направо, как их видит человек; $icons — какие значки зажечь (0 — градус, 1 — «MT», 2 — «G»)
+	my ($text, $icons) = @_;
+	my @mask = (0) x $N;
+	my @ch = split //, sprintf('%-4.4s', $text);
+
+	for my $u (0 .. 3) {
+		my $leds = $POS[$opt{rotate} ? 3 - $u : $u];
+		my $segs = $SEG{$ch[$u]} // '';
+		my $i = 0;
+
+		for my $s (qw(a b c d e f g)) {
+			my $want = $opt{rotate} ? $ROT{$s} : $s;
+			$mask[$leds->[$i]] = 1 if index($segs, $want) >= 0;
+			$i++;
+		}
+	}
+	$mask[$_] = 1 for @$icons;
+
+	return \@mask;
+}
+
+sub show {
+	my ($fh, $mask, $rgb) = @_;
+	my $k = $opt{brightness} / 100 * 0.4;    # прошивка ждёт яркость, умноженную на 0,4 (так шлёт программа Thermalright)
+	my @c = map { int($_ * $k) } @$rgb;
+	my $payload = join '', map { $mask->[$REMAP[$_]] ? pack('C3', @c) : "\0\0\0" } 0 .. $N - 1;
+	my $pkt = pack('C4 x8 C x3 v x2', 0xDA, 0xDB, 0xDC, 0xDD, 2, length $payload) . $payload;
+	for (my $o = 0; $o < length $pkt; $o += 64) {
+		my $chunk = substr($pkt, $o, 64);
+		send_report($fh, $chunk . "\0" x (64 - length $chunk));
+	}
+	sleep 0.03;
+}
+
+sub send_report {    # hidraw: первый байт — номер отчёта (у этого устройства номеров нет — 0), затем 64 байта
+	my ($fh, $data) = @_;
+	my $n = syswrite($fh, "\0" . $data);
+	die "$ME: запись в устройство: $!\n" unless defined $n && $n == 65;
+}
+
+sub sysread_timeout {
+	my ($fh, $sec) = @_;
+	my $rin = '';
+	vec($rin, fileno($fh), 1) = 1;
+	return unless select(my $rout = $rin, undef, undef, $sec);
+	sysread($fh, my $buf, 64) or return;
+
+	return $buf;
+}
+
+sub find_device {
+	for my $d (glob '/sys/class/hidraw/hidraw*') {
+		open my $u, '<', "$d/device/uevent" or next;
+		local $/;
+		my $ue = <$u>;
+		return '/dev/' . ($d =~ m{([^/]+)$})[0] if $ue =~ /HID_ID=0003:00000416:00008001/i;
+	}
+
+	return;
+}
+
+sub ram_temp {    # максимум по модулям DDR5 (датчики spd5118)
+	my $max;
+	for my $h (glob '/sys/class/hwmon/hwmon*') {
+		open my $n, '<', "$h/name" or next;
+		chomp(my $name = <$n> // '');
+		next unless $name eq 'spd5118';
+		open my $t, '<', "$h/temp1_input" or next;
+		my $v = <$t>;
+		next unless defined $v && $v =~ /^-?\d+/;
+		$v /= 1000;
+		$max = $v if !defined $max || $v > $max;
+	}
+
+	return $max;
+}
+
+sub mem_used {    # занято и всего, ГБ: MemTotal - MemAvailable (как «used» у free)
+	open my $h, '<', '/proc/meminfo' or return;
+	my %m;
+	while (<$h>) { $m{$1} = $2 if /^(MemTotal|MemAvailable):\s+(\d+) kB/ }
+	return unless $m{MemTotal} && defined $m{MemAvailable};
+
+	return (($m{MemTotal} - $m{MemAvailable}) / 1048576, $m{MemTotal} / 1048576);
+}
+
+sub mem_speed {    # МТ/с: ключ --freq, иначе файл от ExecStartPre, иначе DMI (только у root)
+	return $opt{freq} if $opt{freq};
+	if (open my $h, '<', $opt{q{freq-file}}) {
+		my $v = <$h>;
+		return $1 if defined $v && $v =~ /^(\d+)/;
+	}
+
+	return $> == 0 ? dmi_mem_speed() : undef;
+}
+
+# Рабочая частота из DMI (тип 17): первый модуль с «Configured Memory Speed: N MT/s» (пустые слоты - Unknown).
+# MC3_DMIDECODE - другая команда вместо dmidecode (для проверки разбора).
+sub dmi_mem_speed {
+	my $cmd = $ENV{MC3_DMIDECODE} // 'dmidecode -t 17';
+	open my $h, '-|', "$cmd 2>/dev/null" or return;
+	while (<$h>) {
+		return $1 if /^\s*Configured (?:Memory|Clock) Speed:\s*(\d+)\s*(?:MT\/s|MHz)/;
+	}
+
+	return;
+}
+
+__END__
+
+=encoding utf8
+
+=head1 НАЗВАНИЕ
+
+mc3-display - температура модулей ОЗУ на дисплее кулера памяти Thermalright MC-3 Digital
+
+=head1 СИНТАКСИС
+
+mc3-display [--once | --test | --value N] [--interval СЕК] [--warn N] [--crit N] [--brightness %] [--device ПУТЬ]
+
+=head1 ОПИСАНИЕ
+
+Раз в секунду берёт наибольшую температуру модулей DDR5 (датчики spd5118) и выводит её на 7-сегментный дисплей кулера
+(три цифры и «C»). Вместо температуры или по кругу с ней - занятую память (ГБ) и рабочую частоту памяти
+(МТ/с): для них у дисплея есть свои значки «G» и «MT». Цвет: зелёный - ниже --warn, оранжевый - от --warn, красный - от --crit; нет данных - «---» синим.
+Дисплей сам ничего не измеряет: пока программа ничего не шлёт, сегменты бегут по кругу.
+
+Протокол - 64-байтные отчёты HID: заголовок DA DB DC DD, команда 2, длина, затем RGB на каждый из 31 светодиода
+(раскладка LC1, PM=128).
+
+=head1 КЛЮЧИ
+
+=over
+
+=item B<--mode> temp|mem|freq - что показывать (по умолчанию temp): температура самого горячего модуля DDR5 (значок
+градуса); занятая память, ГБ (значок «G»; цвет: зелёный, от 70 % - оранжевый, от 90 % - красный); рабочая частота памяти,
+МТ/с (значок «MT»).
+
+=item B<--cycle> РЕЖИМ:СЕК,... - режимы по кругу, например temp:8,mem:3,freq:3.
+
+=item B<--freq> N - частота памяти, МТ/с (если её не прочитать: DMI доступен только root).
+
+=item B<--freq-file> ФАЙЛ - откуда брать частоту (по умолчанию /run/mc3-display/mem-speed).
+
+=item B<--write-mem-speed> ФАЙЛ - прочитать частоту из DMI (dmidecode, нужен root), записать в ФАЙЛ и выйти - так служба
+готовит её для основного процесса без прав. Частота не меняется до перезагрузки: её выставляет BIOS.
+
+=item B<--once> - показать текущее значение режима один раз и выйти.
+
+=item B<--test> - зажечь все сегменты белым на 3 с, затем показать температуру и выйти.
+
+=item B<--icons> - по очереди зажечь три значка (по 4 с каждый) и выйти.
+
+=item B<--rotate>, B<--no-rotate> - кулер стоит повёрнутым на 180° или штатно (по умолчанию — штатно).
+
+=item B<--text> СТРОКА [B<--dot>] - показать до 4 знаков (0-9, C, минус, пробел) белым, со значком 0 (знак градуса), и выйти.
+
+=item B<--value> N - показать число N (проверка цифр) и выйти.
+
+=item B<--handshake> - послать приветствие и напечатать ответ (прошивка отвечает один раз после включения питания).
+
+=item B<--interval> СЕК - период обновления (по умолчанию 1).
+
+=item B<--warn> N, B<--crit> N - пороги цвета, °C (по умолчанию 50 и 65).
+
+=item B<--brightness> % - яркость 0-100 (по умолчанию 100).
+
+=item B<--device> ПУТЬ - устройство hidraw (по умолчанию ищется по 0416:8001).
+
+=item B<-h>, B<--help>; B<--usage>; B<-V>, B<--version>.
+
+=back
+
+=head1 КОД ВОЗВРАТА
+
+0 - готово; 2 - неверный ключ; иначе - ошибка устройства (сообщение в stderr).
+
+=head1 ФАЙЛЫ
+
+/dev/hidrawN - устройство (ищется по 0416:8001). Доступ без root - правило udev: из пакета
+/usr/lib/udev/rules.d/60-thermalright-mc3.rules, при установке вручную - то же в /etc/udev/rules.d/:
+
+    SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0416", ATTRS{idProduct}=="8001", MODE="0660", GROUP="plugdev", TAG+="uaccess",
+      TAG+="systemd", ENV{SYSTEMD_WANTS}+="mc3-display.service"
+
+Служба: /usr/lib/systemd/system/mc3-display.service - системная, запускается при появлении кулера (правило udev)
+и при загрузке; настройки - /etc/default/mc3-display (MC3_OPTS). Частота памяти для режима freq - /run/mc3-display/mem-speed
+(пишет ExecStartPre с правами root).
+
+=head1 ПРИМЕРЫ
+
+mc3-display --test
+
+Постоянно - системной службой из пакета (включается при установке). Перед ручным запуском (--test, --text,
+--icons) службу остановить - устройство одно: sudo systemctl stop mc3-display; после - start.
+
+mc3-display --mode mem --once            # занятая память, ГБ (значок «G»)
+
+mc3-display --cycle temp:8,mem:3,freq:3  # по кругу: температура 8 с, занято 3 с, частота 3 с
+
+=head1 LICENSE
+
+This is free software; you can redistribute it and/or modify it under the same terms as the Perl 5 programming
+language system itself.
+
+=cut
